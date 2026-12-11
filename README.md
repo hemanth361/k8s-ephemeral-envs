@@ -88,7 +88,30 @@ bug today and turns red the day a compensating release lands, so the marker gets
 
 ## Results
 
-Pending the first CI run: the table is filled from the job summary of a real run, not estimated.
+Measured on a GitHub-hosted `ubuntu-24.04` runner, first run on `main`
+([run 48816027649](https://github.com/hemanth361/k8s-ephemeral-envs/actions/runs/48816027649), namespace `br-main`).
+Numbers come from the job's `timings.jsonl` artifact, not estimates.
+
+| Phase | Seconds |
+|---|---:|
+| kind cluster up (`--wait 120s`) | 38.3 |
+| build both images (cold, no layer cache) | 12.3 |
+| side-load images into kind | 3.3 |
+| `helm upgrade --install --wait` (5 Deployments ready) | 6.6 |
+| `helm test` (Pod start + 26 checks in-cluster) | 4.3 |
+| verified teardown (uninstall, delete ns, delete cluster) | 6.5 |
+| **total, PR open → clean slate** | **71.3** |
+
+| Check | Result |
+|---|---|
+| In-cluster suite | 25 passed, 1 xfailed (the pinned stock-leak defect), pytest time 0.33 s |
+| TTL reaper on the live cluster | expired `stale-demo` deleted, live namespace kept |
+| Teardown verification | namespace gone, cluster gone |
+| Unit tests | 41 passed on Python 3.10 and 3.12 |
+| Chart | `helm lint --strict` clean; 0 policy violations; `latest` tag rejected |
+
+Cluster creation is over half the wall time. Next lever: a pre-baked kind node image or a shared
+cluster with one namespace per PR (the TTL reaper is already built for that).
 
 ## Run it yourself
 

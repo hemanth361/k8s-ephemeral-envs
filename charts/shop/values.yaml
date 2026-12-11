@@ -1,0 +1,35 @@
+# One release per namespace, so Services keep short fixed names (auth, catalog, ...)
+# and the apps' default service URLs resolve through cluster DNS unchanged.
+image:
+  repository: shop-services
+  tag: dev            # CI sets this to the commit SHA; the policy check rejects "latest"
+  pullPolicy: IfNotPresent
+
+pr: "none"            # stamped onto every object as ephemeral/pr for traceability
+
+services:
+  auth: {}
+  catalog:
+    env:
+      TEST_MODE: "1"          # enables POST /_test/reset so tests stay independent
+      SEED_STOCK: "1000"
+  payments: {}
+  orders:
+    env:
+      AUTH_URL: http://auth:8000
+      CATALOG_URL: http://catalog:8000
+      PAYMENTS_URL: http://payments:8000
+  web:
+    env:
+      AUTH_URL: http://auth:8000
+      CATALOG_URL: http://catalog:8000
+      ORDERS_URL: http://orders:8000
+
+resources:
+  requests: { cpu: 50m, memory: 64Mi }
+  limits: { cpu: 500m, memory: 256Mi }
+
+tests:
+  image:
+    repository: shop-tests
+  expectedNamespace: ""   # CI passes the PR namespace; the suite asserts it really ran there

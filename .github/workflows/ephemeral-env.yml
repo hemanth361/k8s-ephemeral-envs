@@ -1,0 +1,201 @@
+name: ephemeral-env
+
+# One throwaway Kubernetes environment per pull request:
+# kind cluster -> build + side-load images -> Helm install into pr-<n> -> in-cluster tests -> verified teardown.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to the same PR cancels the old environment instead of racing it.
+concurrency:
+  group: ephemeral-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash  # bash -eo pipefail: `helm test | tee` fails when helm test fails
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pytest -q
+
+  chart:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e .
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      - name: helm lint
+        run: helm lint charts/shop --strict --set image.tag=ci
+      - name: Render and enforce policy
+        run: |
+          helm template shop charts/shop -n pr-0 --set image.tag=ci --set-string pr=0 \
+            --set tests.expectedNamespace=pr-0 > rendered.yaml
+          python -m envtools policy rendered.yaml
+          test "$(grep -c '^kind: Deployment' rendered.yaml)" -eq 5
+          test "$(grep -c '^kind: Service$' rendered.yaml)" -eq 5
+      - name: Policy rejects an unpinned image (negative check)
+        run: |
+          helm template shop charts/shop --set image.tag=latest > bad.yaml
+          if python -m envtools policy bad.yaml; then echo "::error::policy accepted image tag latest"; exit 1; fi
+
+  ephemeral-env:
+    needs: [unit, chart]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CLUSTER: ephemeral
+      TIMINGS: timings.jsonl
+      # Untrusted refs go through env, never inline ${{ }} in scripts.
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_REF: ${{ github.head_ref || github.ref_name }}
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e .
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      - uses: helm/kind-action@v1
+        with:
+          install_only: true
+
+      - name: Resolve environment name
+        id: env
+        run: |
+          echo "ns=$(python -m envtools name --pr "$PR" --ref "$HEAD_REF")" >> "$GITHUB_OUTPUT"
+          echo "tag=${SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Create kind cluster
+        run: |
+          T0=$(date +%s.%N)
+          kind create cluster --name "$CLUSTER" --wait 120s
+          python -m envtools timing "$TIMINGS" cluster_up "$T0"
+
+      - name: Build images
+        env:
+          TAG: ${{ steps.env.outputs.tag }}
+        run: |
+          T0=$(date +%s.%N)
+          docker build -q -t "shop-services:$TAG" services
+          docker build -q -t "shop-tests:$TAG" incluster
+          python -m envtools timing "$TIMINGS" build_images "$T0"
+
+      - name: Side-load images into kind (no registry)
+        env:
+          TAG: ${{ steps.env.outputs.tag }}
+        run: |
+          T0=$(date +%s.%N)
+          kind load docker-image "shop-services:$TAG" "shop-tests:$TAG" --name "$CLUSTER"
+          python -m envtools timing "$TIMINGS" load_images "$T0"
+
+      - name: Create namespace with PR, SHA and TTL metadata
+        env:
+          NS: ${{ steps.env.outputs.ns }}
+        run: |
+          python -m envtools namespace "$NS" --pr "$PR" --sha "$SHA" --ttl-hours 6 | kubectl apply -f -
+          kubectl get namespace "$NS" --show-labels
+
+      - name: Deploy (helm --wait = every readiness probe green)
+        env:
+          NS: ${{ steps.env.outputs.ns }}
+          TAG: ${{ steps.env.outputs.tag }}
+        run: |
+          T0=$(date +%s.%N)
+          helm upgrade --install shop charts/shop -n "$NS" \
+            --set image.tag="$TAG" --set-string pr="${PR:-none}" --set tests.expectedNamespace="$NS" \
+            --wait --timeout 180s
+          python -m envtools timing "$TIMINGS" deploy "$T0"
+          kubectl -n "$NS" get pods -o wide
+
+      - name: In-cluster smoke + API tests (helm test)
+        env:
+          NS: ${{ steps.env.outputs.ns }}
+        run: |
+          T0=$(date +%s.%N)
+          helm test shop -n "$NS" --logs --timeout 180s 2>&1 | tee helm-test.log
+          python -m envtools timing "$TIMINGS" incluster_tests "$T0"
+
+      - name: TTL reaper deletes an expired namespace and keeps the live one
+        env:
+          NS: ${{ steps.env.outputs.ns }}
+        run: |
+          python -m envtools namespace stale-demo --pr 0 --sha "$SHA" --ttl-hours 1 \
+            | jq '.metadata.annotations["ephemeral/expires-at"] = "2000-01-01T00:00:00Z"' \
+            | kubectl apply -f -
+          python -m envtools reap
+          if kubectl get namespace stale-demo >/dev/null 2>&1; then echo "::error::reaper left stale-demo"; exit 1; fi
+          kubectl get namespace "$NS"
+
+      - name: Diagnostics on failure
+        if: failure()
+        env:
+          NS: ${{ steps.env.outputs.ns }}
+        run: |
+          mkdir -p diagnostics
+          kubectl get all,events -A > diagnostics/cluster.txt 2>&1 || true
+          kubectl -n "$NS" describe pods > diagnostics/describe-pods.txt 2>&1 || true
+          for p in $(kubectl -n "$NS" get pods -o name 2>/dev/null); do
+            kubectl -n "$NS" logs "$p" --all-containers > "diagnostics/${p#pod/}.log" 2>&1 || true
+          done
+
+      - name: Teardown (verified)
+        if: always()
+        env:
+          NS: ${{ steps.env.outputs.ns }}
+        run: |
+          T0=$(date +%s.%N)
+          if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
+            helm uninstall shop -n "$NS" --wait --timeout 120s || true
+            kubectl delete namespace "$NS" --wait=true --timeout=120s --ignore-not-found
+            if kubectl get namespace "$NS" >/dev/null 2>&1; then echo "::error::namespace $NS survived teardown"; exit 1; fi
+            kind delete cluster --name "$CLUSTER"
+          fi
+          if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then echo "::error::cluster survived teardown"; exit 1; fi
+          python -m envtools timing "$TIMINGS" teardown "$T0"
+
+      - name: "Summary (gate: all 25 in-cluster tests passed)"
+        if: always()
+        env:
+          NS: ${{ steps.env.outputs.ns }}
+        run: |
+          python -m envtools summary "$TIMINGS" --test-log helm-test.log --namespace "$NS" --require-passed 25 \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ephemeral-env-${{ steps.env.outputs.ns }}
+          path: |
+            timings.jsonl
+            helm-test.log
+            diagnostics/
+          if-no-files-found: ignore

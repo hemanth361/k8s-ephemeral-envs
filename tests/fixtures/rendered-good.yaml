@@ -1,0 +1,51 @@
+# Shape of `helm template` output for one service plus the test Pod (kept in sync by hand;
+# CI runs the same policy check on the real rendered chart).
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth
+  labels: {ephemeral/pr: "42"}
+spec:
+  selector: {app.kubernetes.io/name: auth}
+  ports: [{name: http, port: 8000, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth
+  labels: {ephemeral/pr: "42"}
+spec:
+  replicas: 1
+  template:
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001}
+      containers:
+        - name: auth
+          image: "shop-services:0123456789ab"
+          imagePullPolicy: IfNotPresent
+          readinessProbe: {httpGet: {path: /health, port: http}}
+          livenessProbe: {httpGet: {path: /health, port: http}}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: shop-incluster-tests
+  labels: {ephemeral/pr: "42"}
+  annotations: {helm.sh/hook: test}
+spec:
+  automountServiceAccountToken: false
+  securityContext: {runAsNonRoot: true}
+  containers:
+    - name: pytest
+      image: "shop-tests:0123456789ab"
+      imagePullPolicy: IfNotPresent
+      resources:
+        requests: {cpu: 50m, memory: 64Mi}
+        limits: {cpu: 500m, memory: 256Mi}
+      securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true}

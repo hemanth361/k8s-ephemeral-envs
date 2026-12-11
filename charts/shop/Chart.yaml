@@ -1,0 +1,6 @@
+apiVersion: v2
+name: shop
+description: QualityGate demo shop (auth, catalog, orders, payments, web) packaged for one throwaway namespace per pull request.
+type: application
+version: 0.1.0
+appVersion: "qualitygate-f4fc1fb"

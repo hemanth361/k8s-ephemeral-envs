@@ -1,0 +1,37 @@
+[project]
+name = "k8s-ephemeral-envs"
+version = "0.1.0"
+description = "Throwaway Kubernetes test environment per pull request: kind + Helm, in-cluster smoke/API tests, verified teardown."
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["pyyaml>=6.0"]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+    "httpx>=0.27,<0.28",
+    "fastapi>=0.115,<0.116",
+    "uvicorn>=0.32,<0.33",
+    "python-multipart>=0.0.9",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = ["integration: starts the five services as local processes"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["services"]  # vendored verbatim from qualitygate
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "BLE", "RUF100"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["envtools"]

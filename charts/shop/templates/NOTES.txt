@@ -1,0 +1,2 @@
+Shop deployed to namespace {{ .Release.Namespace }} (pr={{ .Values.pr }}, image tag {{ .Values.image.tag }}).
+Run the in-cluster smoke + API suite:  helm test {{ .Release.Name }} -n {{ .Release.Namespace }} --logs
